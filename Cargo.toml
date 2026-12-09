@@ -1,0 +1,51 @@
+[package]
+name = "glkit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Building blocks for linters and bots that review GitLab merge requests"
+license = "Apache-2.0"
+repository = "https://github.com/gecube/glkit-rs"
+readme = "README.md"
+keywords = ["gitlab", "merge-request", "ci", "linter", "bot"]
+categories = ["api-bindings", "development-tools"]
+
+[features]
+default = ["gitlab", "mrci", "approvals", "cigit", "mdnote", "rustls"]
+# The REST API v4 client and the types it reads.
+gitlab = ["dep:ureq", "dep:serde", "dep:serde_json", "dep:httpdate", "dep:form_urlencoded", "dep:percent-encoding"]
+# The merge request of the CI pipeline: one note, one label, the approval.
+mrci = ["gitlab", "dep:regex"]
+# Approval rules as a gate bot reads them.
+approvals = ["gitlab"]
+# The git side of a merge request pipeline. No dependencies.
+cigit = []
+# Markdown table rows and links for notes.
+mdnote = ["dep:percent-encoding"]
+# TLS for https:// instances: rustls (default) or the platform's.
+rustls = ["ureq?/rustls"]
+native-tls = ["ureq?/native-tls"]
+
+[dependencies]
+form_urlencoded = { version = "1.2", optional = true }
+httpdate = { version = "1.0", optional = true }
+percent-encoding = { version = "2.3", optional = true }
+regex = { version = "1.10", optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
+ureq = { version = "3.6", default-features = false, features = ["gzip"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+tiny_http = "0.12"
+
+[[test]]
+name = "gitlab"
+required-features = ["gitlab"]
+
+[[test]]
+name = "mrci"
+required-features = ["mrci"]
+
+[package.metadata.docs.rs]
+all-features = true

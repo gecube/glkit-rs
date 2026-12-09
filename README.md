@@ -3,9 +3,10 @@
 [![test](https://github.com/gecube/glkit-rs/actions/workflows/test.yml/badge.svg)](https://github.com/gecube/glkit-rs/actions/workflows/test.yml)
 
 Rust building blocks for linters and bots that review GitLab merge requests.
-The Rust port of [glkit](https://github.com/gecube/glkit) v0.2.0: the same
-modules, the same behaviour, the same tests; and, beyond the Go one, an async
-client, a webhook receiver and a fake GitLab for tests.
+The Rust port of the Go [glkit](https://github.com/gecube/glkit) (as of its
+v0.2.0; the two are versioned apart): the same modules, the same behaviour,
+the same tests; and, beyond the Go one, an async client, a webhook receiver
+and a fake GitLab for tests.
 
 A linter that runs in a merge request pipeline, or a bot that reviews merge
 requests, usually ends up writing the same glue: post its verdict as a note
@@ -38,23 +39,23 @@ blocking, or [reqwest](https://crates.io/crates/reqwest) on tokio for
 
 ```toml
 [dependencies]
-glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.1.1" }
+glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.2.0" }
 ```
 
 Only some modules:
 
 ```toml
-glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.1.1", default-features = false, features = ["cigit", "mdnote"] }
+glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.2.0", default-features = false, features = ["cigit", "mdnote"] }
 ```
 
 The async client, the webhook receiver and the fake GitLab for tests:
 
 ```toml
 [dependencies]
-glkit = { git = "https://github.com/gecube/glkit-rs", features = ["async", "webhook"] }
+glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.2.0", features = ["async", "webhook"] }
 
 [dev-dependencies]
-glkit = { git = "https://github.com/gecube/glkit-rs", features = ["gitlabtest"] }
+glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.2.0", features = ["gitlabtest"] }
 ```
 
 Rust 1.88 or newer.

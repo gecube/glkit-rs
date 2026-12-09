@@ -32,13 +32,13 @@ goes through [ureq](https://crates.io/crates/ureq), blocking, with rustls
 
 ```toml
 [dependencies]
-glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.1.0" }
+glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.1.1" }
 ```
 
 Only some modules:
 
 ```toml
-glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.1.0", default-features = false, features = ["cigit", "mdnote"] }
+glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.1.1", default-features = false, features = ["cigit", "mdnote"] }
 ```
 
 Rust 1.88 or newer.

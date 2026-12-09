@@ -22,22 +22,34 @@ approvals = ["gitlab"]
 cigit = []
 # Markdown table rows and links for notes.
 mdnote = ["dep:percent-encoding"]
+# gitlab::AsyncClient: the same client on tokio, through reqwest.
+async = ["gitlab", "dep:reqwest", "dep:tokio"]
+# Receives GitLab's webhooks: the X-Gitlab-Token check and the events.
+webhook = ["dep:http", "dep:serde", "dep:serde_json", "dep:subtle"]
+# A fake GitLab for tests, served on a local port.
+gitlabtest = ["gitlab", "dep:tiny_http"]
 # TLS for https:// instances: rustls (default) or the platform's.
-rustls = ["ureq?/rustls"]
-native-tls = ["ureq?/native-tls"]
+rustls = ["ureq?/rustls", "reqwest?/rustls"]
+native-tls = ["ureq?/native-tls", "reqwest?/native-tls"]
 
 [dependencies]
 form_urlencoded = { version = "1.2", optional = true }
+http = { version = "1.1", optional = true }
 httpdate = { version = "1.0", optional = true }
 percent-encoding = { version = "2.3", optional = true }
 regex = { version = "1.10", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2"], optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
+subtle = { version = "2.6", optional = true }
+tiny_http = { version = "0.12", optional = true }
+tokio = { version = "1.40", default-features = false, features = ["time"], optional = true }
 ureq = { version = "3.6", default-features = false, features = ["gzip"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 tiny_http = "0.12"
+tokio = { version = "1.40", features = ["macros", "rt", "time"] }
 
 [[test]]
 name = "gitlab"
@@ -46,6 +58,18 @@ required-features = ["gitlab"]
 [[test]]
 name = "mrci"
 required-features = ["mrci"]
+
+[[test]]
+name = "async"
+required-features = ["async"]
+
+[[test]]
+name = "webhook"
+required-features = ["webhook"]
+
+[[test]]
+name = "gitlabtest"
+required-features = ["gitlabtest", "mrci", "async"]
 
 [package.metadata.docs.rs]
 all-features = true

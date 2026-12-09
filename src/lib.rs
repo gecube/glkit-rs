@@ -14,8 +14,12 @@
 //! | [`approvals`] | The approval rules of a merge request as a gate bot sees them. |
 //! | [`cigit`] | The git side of a merge request pipeline: the base commit, a worktree of it, the changed files. |
 //! | [`mdnote`] | Markdown table rows and links to a file at a commit, for notes. |
+//! | [`webhook`] | Receives GitLab's webhooks: the `X-Gitlab-Token` check in constant time, the events. |
+//! | [`gitlabtest`] | A fake GitLab for tests, on a local port: merge requests, notes, labels, approvals, faults. |
 //!
-//! Each module is a cargo feature of the same name; all are on by default.
+//! Each module is a cargo feature of the same name. The first five are on by
+//! default; `webhook`, `gitlabtest` and `async` ([`gitlab::AsyncClient`]) are
+//! not.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -26,10 +30,14 @@ pub mod approvals;
 pub mod cigit;
 #[cfg(feature = "gitlab")]
 pub mod gitlab;
+#[cfg(feature = "gitlabtest")]
+pub mod gitlabtest;
 #[cfg(feature = "mdnote")]
 pub mod mdnote;
 #[cfg(feature = "mrci")]
 pub mod mrci;
+#[cfg(feature = "webhook")]
+pub mod webhook;
 
 #[cfg(any(feature = "gitlab", feature = "mdnote"))]
 mod escape;

@@ -6,14 +6,18 @@
 //! `***` in every error. A project is named by its numeric id or its full
 //! path, as the API takes both.
 //!
-//! Requests block; a tool that runs on an async runtime calls them from a
-//! blocking task.
+//! [`Client`]'s requests block. [`AsyncClient`] (feature `async`) is the same
+//! client on tokio: the same endpoints, retries and errors, awaited.
 
+#[cfg(feature = "async")]
+mod async_client;
 mod endpoints;
 // The fields are GitLab's, named as the API names them.
 #[allow(missing_docs)]
 mod types;
 
+#[cfg(feature = "async")]
+pub use async_client::{AsyncClient, AsyncSleep, http_client};
 pub use endpoints::merge_request_path;
 pub use types::*;
 
@@ -84,6 +88,37 @@ pub struct Retry {
 impl Retry {
     /// No retries at all.
     pub const NONE: Retry = Retry { delays: Vec::new(), writes: false, max_retry_after: Duration::ZERO };
+
+    /// The pause before attempt `attempt + 1` of a request that failed with
+    /// `error`, or `None` when it is not tried again. `again` says whether
+    /// this kind of request is retried at all. Counts the attempt in
+    /// `error`.
+    fn next(&self, again: bool, attempt: usize, error: &mut Error, retry_after: Option<&str>) -> Option<Duration> {
+        let Error::Api(api) = error else { return None };
+        api.attempts = attempt as u32 + 1;
+        if !again || !api.retryable() || attempt >= self.delays.len() {
+            return None;
+        }
+        Some(self.delay(self.delays[attempt], retry_after))
+    }
+
+    /// The pause before the next attempt: GitLab's `Retry-After` when the
+    /// client honours it and GitLab said one, else the planned delay.
+    fn delay(&self, planned: Duration, retry_after: Option<&str>) -> Duration {
+        let limit = self.max_retry_after;
+        let v = retry_after.map(str::trim).unwrap_or("");
+        if limit.is_zero() || v.is_empty() {
+            return planned;
+        }
+        let d = if let Ok(n) = v.parse::<u64>() {
+            Duration::from_secs(n)
+        } else if let Ok(when) = httpdate::parse_http_date(v) {
+            when.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO)
+        } else {
+            planned
+        };
+        d.min(limit)
+    }
 }
 
 impl Default for Retry {
@@ -326,6 +361,80 @@ impl From<Error> for Failed {
     }
 }
 
+/// The body of a request, as JSON.
+fn encode_body(method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<Option<Vec<u8>>, Error> {
+    body.map(|b| serde_json::to_vec(b).map_err(|e| Error::Request(format!("{method} {path}: {e}")))).transpose()
+}
+
+/// The URL of `path` under `api`, with `query` added to the query `path`
+/// may carry.
+fn request_url(api: &str, path: &str, query: &[(&str, &str)]) -> String {
+    let mut url = format!("{api}{path}");
+    if !query.is_empty() {
+        url.push(if path.contains('?') { '&' } else { '?' });
+        url.push_str(&form_urlencoded::Serializer::new(String::new()).extend_pairs(query).finish());
+    }
+    url
+}
+
+/// Takes the token out of what a request says.
+struct Scrub<'a> {
+    method: &'a str,
+    path: &'a str,
+    token: &'a str,
+}
+
+impl Scrub<'_> {
+    fn text(&self, s: &str) -> String {
+        if self.token.is_empty() { s.to_string() } else { s.replace(self.token, "***") }
+    }
+
+    /// GitLab's failure, or with status 0 no answer.
+    fn api_error(&self, status: u16, detail: &str) -> Error {
+        Error::Api(ApiError {
+            method: self.method.to_string(),
+            path: self.path.to_string(),
+            status,
+            detail: cut(&self.text(detail)),
+            attempts: 0,
+        })
+    }
+
+    /// A request that could not be built.
+    fn request_error(&self, e: impl fmt::Display) -> Error {
+        Error::Request(self.text(&format!("{} {}: {e}", self.method, self.path)))
+    }
+
+    fn too_large(&self) -> Error {
+        Error::Other(format!("{} {}: the answer is over {} MiB", self.method, self.path, MAX_ANSWER >> 20))
+    }
+
+    /// GitLab's answer: an [`Answer`] for 2xx, else the failure.
+    fn answer(&self, status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Result<Answer, Failed> {
+        if status / 100 != 2 {
+            let retry_after = headers.iter().find(|(k, _)| k == "retry-after").map(|(_, v)| v.clone());
+            return Err(Failed { error: self.api_error(status, String::from_utf8_lossy(&body).trim()), retry_after });
+        }
+        Ok(Answer { status, headers, body, method: self.method.to_string(), path: self.path.to_string() })
+    }
+}
+
+/// The query of page `page` of a list: `query` without its own paging.
+fn page_query<'a>(query: &[(&'a str, &'a str)], page: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut q: Vec<(&str, &str)> = query.iter().filter(|(k, _)| *k != "per_page" && *k != "page").copied().collect();
+    q.extend([("per_page", "100"), ("page", page)]);
+    q
+}
+
+/// The page after `answer`, from its `X-Next-Page`; `None` after the last.
+fn next_page(answer: &Answer, path: &str) -> Result<Option<u64>, Error> {
+    let next = answer.header("X-Next-Page").map(str::trim).unwrap_or("");
+    if next.is_empty() {
+        return Ok(None);
+    }
+    next.parse().map(Some).map_err(|e| Error::Other(format!("GET {path}: X-Next-Page {next:?}: {e}")))
+}
+
 impl Client {
     /// Sends one request with `body` as JSON and returns GitLab's answer.
     /// `path` is relative to [`Client::api`] and may carry a query; `query`
@@ -337,28 +446,18 @@ impl Client {
         query: &[(&str, &str)],
         body: Option<&serde_json::Value>,
     ) -> Result<Answer, Error> {
-        let data = match body {
-            Some(b) => Some(serde_json::to_vec(b).map_err(|e| Error::Request(format!("{method} {path}: {e}")))?),
-            None => None,
-        };
-        let mut url = format!("{}{}", self.api, path);
-        if !query.is_empty() {
-            url.push(if path.contains('?') { '&' } else { '?' });
-            url.push_str(&form_urlencoded::Serializer::new(String::new()).extend_pairs(query).finish());
-        }
-        let retry = method == "GET" || self.retry.writes;
+        let data = encode_body(method, path, body)?;
+        let url = request_url(&self.api, path, query);
+        let again = method == "GET" || self.retry.writes;
         let mut attempt = 0;
         loop {
             let Failed { mut error, retry_after } = match self.try_once(method, path, &url, data.as_deref()) {
                 Ok(answer) => return Ok(answer),
                 Err(f) => f,
             };
-            let Error::Api(api) = &mut error else { return Err(error) };
-            api.attempts = attempt as u32 + 1;
-            if !retry || !api.retryable() || attempt >= self.retry.delays.len() {
+            let Some(delay) = self.retry.next(again, attempt, &mut error, retry_after.as_deref()) else {
                 return Err(error);
-            }
-            let delay = self.retry_delay(self.retry.delays[attempt], retry_after.as_deref());
+            };
             if let Some(logf) = &self.logf {
                 logf(&format!("{error}; retrying in {delay:?}"));
             }
@@ -381,40 +480,11 @@ impl Client {
         self.send(method, path, query, body)?.json()
     }
 
-    /// The pause before the next attempt: GitLab's `Retry-After` when the
-    /// client honours it and GitLab said one, else the planned delay.
-    fn retry_delay(&self, planned: Duration, retry_after: Option<&str>) -> Duration {
-        let limit = self.retry.max_retry_after;
-        let v = retry_after.map(str::trim).unwrap_or("");
-        if limit.is_zero() || v.is_empty() {
-            return planned;
-        }
-        let d = if let Ok(n) = v.parse::<u64>() {
-            Duration::from_secs(n)
-        } else if let Ok(when) = httpdate::parse_http_date(v) {
-            when.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO)
-        } else {
-            planned
-        };
-        d.min(limit)
-    }
-
     /// One attempt of [`Client::send`]: an [`ApiError`] for a failure that
     /// another attempt might not have.
     fn try_once(&self, method: &str, path: &str, url: &str, data: Option<&[u8]>) -> Result<Answer, Failed> {
         let token = self.token.get()?;
-        let scrub = |s: &str| {
-            if token.is_empty() { s.to_string() } else { s.replace(&token, "***") }
-        };
-        let api_error = |status: u16, detail: &str| {
-            Error::Api(ApiError {
-                method: method.to_string(),
-                path: path.to_string(),
-                status,
-                detail: cut(&scrub(detail)),
-                attempts: 0,
-            })
-        };
+        let scrub = Scrub { method, path, token: &token };
         let req = ureq::http::Request::builder()
             .method(method)
             .uri(url)
@@ -430,8 +500,8 @@ impl Client {
                 .map(|r| self.agent.run(self.agent.configure_request(r).http_status_as_error(false).build())),
         };
         let mut resp = match sent {
-            Err(e) => return Err(Error::Request(scrub(&format!("{method} {path}: {e}"))).into()),
-            Ok(Err(e)) => return Err(api_error(0, &network_detail(&e)).into()),
+            Err(e) => return Err(scrub.request_error(e).into()),
+            Ok(Err(e)) => return Err(scrub.api_error(0, &network_detail(&e)).into()),
             Ok(Ok(resp)) => resp,
         };
         let status = resp.status().as_u16();
@@ -440,22 +510,15 @@ impl Client {
             .iter()
             .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
-        let retry_after = headers.iter().find(|(k, _)| k == "retry-after").map(|(_, v)| v.clone());
         let raw = match resp.body_mut().with_config().limit(MAX_ANSWER).read_to_vec() {
             Ok(raw) => raw,
-            Err(ureq::Error::BodyExceedsLimit(_)) => {
-                return Err(
-                    Error::Other(format!("{method} {path}: the answer is over {} MiB", MAX_ANSWER >> 20)).into()
-                );
-            }
+            Err(ureq::Error::BodyExceedsLimit(_)) => return Err(scrub.too_large().into()),
             Err(e) => {
-                return Err(Failed { error: api_error(0, &network_detail(&e)), retry_after });
+                let retry_after = headers.iter().find(|(k, _)| k == "retry-after").map(|(_, v)| v.clone());
+                return Err(Failed { error: scrub.api_error(0, &network_detail(&e)), retry_after });
             }
         };
-        if status / 100 != 2 {
-            return Err(Failed { error: api_error(status, String::from_utf8_lossy(&raw).trim()), retry_after });
-        }
-        Ok(Answer { status, headers, body: raw, method: method.to_string(), path: path.to_string() })
+        scrub.answer(status, headers, raw)
     }
 
     /// Collects every page of a list, following `X-Next-Page`. `path` may
@@ -465,17 +528,12 @@ impl Client {
         let mut page: u64 = 1;
         loop {
             let p = page.to_string();
-            let mut q: Vec<(&str, &str)> =
-                query.iter().filter(|(k, _)| *k != "per_page" && *k != "page").copied().collect();
-            q.extend([("per_page", "100"), ("page", p.as_str())]);
-            let answer = self.send("GET", path, &q, None)?;
-            let batch: Vec<T> = answer.json()?;
-            all.extend(batch);
-            let next = answer.header("X-Next-Page").map(str::trim).unwrap_or("");
-            if next.is_empty() {
-                return Ok(all);
+            let answer = self.send("GET", path, &page_query(query, &p), None)?;
+            all.extend(answer.json::<Vec<T>>()?);
+            match next_page(&answer, path)? {
+                Some(n) => page = n,
+                None => return Ok(all),
             }
-            page = next.parse().map_err(|e| Error::Other(format!("GET {path}: X-Next-Page {next:?}: {e}")))?;
         }
     }
 }

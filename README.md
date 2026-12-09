@@ -4,7 +4,8 @@
 
 Rust building blocks for linters and bots that review GitLab merge requests.
 The Rust port of [glkit](https://github.com/gecube/glkit) v0.2.0: the same
-modules, the same behaviour, the same tests.
+modules, the same behaviour, the same tests; and, beyond the Go one, an async
+client, a webhook receiver and a fake GitLab for tests.
 
 A linter that runs in a merge request pipeline, or a bot that reviews merge
 requests, usually ends up writing the same glue: post its verdict as a note
@@ -22,11 +23,16 @@ glue.
 | `approvals` | The approval rules of a merge request as a gate bot sees them: its CODEOWNERS section is the seal it gives last, every other rule must be met first. |
 | `cigit` | The git side of a merge request pipeline: the base commit, a worktree of it, the changed files. |
 | `mdnote` | Markdown table rows and links to a file at a commit, for notes. |
+| `webhook` | Receives GitLab's webhooks: the `X-Gitlab-Token` check in constant time, the events tools on merge requests read. |
+| `gitlabtest` | A fake GitLab for tests, on a local port: merge requests, notes, labels, approvals, statuses, and faults on demand. |
 
-Each module is a cargo feature of the same name, all on by default. `cigit`
-needs nothing but `git` on the PATH; `mdnote` only `percent-encoding`. HTTP
-goes through [ureq](https://crates.io/crates/ureq), blocking, with rustls
-(feature `rustls`, default) or the platform's TLS (`native-tls`).
+Each module is a cargo feature of the same name. The first five are on by
+default; `webhook` and `gitlabtest` are not, nor is `async`, which adds
+`gitlab::AsyncClient`. `cigit` needs nothing but `git` on the PATH; `mdnote`
+only `percent-encoding`. HTTP goes through [ureq](https://crates.io/crates/ureq),
+blocking, or [reqwest](https://crates.io/crates/reqwest) on tokio for
+`AsyncClient`, with rustls (feature `rustls`, default) or the platform's TLS
+(`native-tls`).
 
 ## Install
 
@@ -39,6 +45,16 @@ Only some modules:
 
 ```toml
 glkit = { git = "https://github.com/gecube/glkit-rs", tag = "v0.1.1", default-features = false, features = ["cigit", "mdnote"] }
+```
+
+The async client, the webhook receiver and the fake GitLab for tests:
+
+```toml
+[dependencies]
+glkit = { git = "https://github.com/gecube/glkit-rs", features = ["async", "webhook"] }
+
+[dev-dependencies]
+glkit = { git = "https://github.com/gecube/glkit-rs", features = ["gitlabtest"] }
 ```
 
 Rust 1.88 or newer.
@@ -179,6 +195,115 @@ that appears after the start or is rotated takes effect without a restart.
 `unapprove` treats an approval that is gone already (404, some versions 401)
 as withdrawn.
 
+## The async client
+
+`gitlab::AsyncClient` (feature `async`) is `gitlab::Client` on tokio: the same
+endpoints, retries, `Retry-After`, token scrubbing and errors, awaited. The
+endpoints are written once for both clients, so they cannot drift apart.
+
+```rust
+use glkit::gitlab::{AsyncClient, file_token};
+
+let c = AsyncClient::new("https://gitlab.com", file_token("/var/run/secrets/gitlab/token"));
+let mr = c.merge_request("group/project", 7).await?;
+c.create_note("group/project", 7, &format!("checked {}", mr.sha)).await?;
+```
+
+Dropping the future stops the request and its retries; `AsyncClient::sleep`
+replaces the pause between retries, and an error from it stops them too.
+`mrci` stays blocking: it runs in a CI job.
+
+## Receiving webhooks
+
+`webhook::Receiver` (feature `webhook`) checks a webhook request and reads
+it. It works with any HTTP server: it takes the headers as an
+`http::HeaderMap` (axum, hyper, reqwest and tonic use it) and the body as
+bytes.
+
+```rust
+use glkit::webhook::{Event, Receiver};
+
+let rx = Receiver::from_file("/var/run/secrets/webhook/token");
+// In the handler of POST /webhook:
+match rx.receive(&headers, &body) {
+    Err(rejected) => (rejected.status(), rejected.to_string()), // 401, 413, 400 or 500
+    Ok(hook) => {
+        if let Ok(Event::MergeRequest(mr)) = hook.event() {
+            if mr.has_new_commits() {
+                // queue the check of mr.project.id, mr.object_attributes.iid
+            }
+        }
+        (204, String::new())
+    }
+}
+```
+
+- The `X-Gitlab-Token` is compared in constant time: how long it takes says
+  nothing of how much of a token is right, nor whether its length is.
+- `Receiver::with_secrets` takes several tokens, to rotate one without
+  dropping hooks; `Receiver::from_file` reads them, one a line, on every
+  request, as from a mounted secret.
+- A receiver without a secret refuses every request (500): a webhook without
+  a secret is anybody's.
+- The token is checked first; then the size (GitLab sends up to 25 MiB),
+  `X-Gitlab-Event`, and the body, a JSON object.
+- `Hook` carries the delivery headers, `Idempotency-Key` among them, for
+  telling a retried delivery from a new one, and the payload. `Hook::event`
+  reads merge request, note, pipeline and push events; any other kind is
+  `Event::Other`, with the payload all there.
+
+GitLab waits 10 seconds for the answer and disables a webhook that keeps
+failing: answer quickly, do the work afterwards, and answer the events the
+tool does not want with 2xx too.
+
+## A fake GitLab for tests
+
+`gitlabtest::GitLab` (feature `gitlabtest`) serves, from memory on a local
+port, the endpoints `gitlab` and `mrci` call. A test sets up users, projects
+and merge requests, runs the tool against the fake, and reads back what the
+tool left: notes, labels, approvals, statuses, the requests themselves.
+
+```rust
+use glkit::gitlabtest::{Fault, GitLab, NewMergeRequest};
+
+let gl = GitLab::start();
+let bot = gl.add_user("lint-bot");
+gl.add_user("alice");
+gl.add_project("group/app");
+let iid = gl.add_merge_request("group/app", NewMergeRequest { author: "alice".into(), ..Default::default() });
+
+// The tool under test, as in a merge request pipeline of that MR.
+let env = gl.ci_env("group/app", iid);
+let mut c = glkit::mrci::Client::from_env_with("my-lint", "TOKEN", |k| match k {
+    "TOKEN" => Some(bot.token.clone()),
+    _ => env.get(k).cloned(),
+})?;
+c.sleep = Some(std::sync::Arc::new(|_| {})); // retry without the pauses
+// GitLab approves, the answer is lost on the way.
+gl.fault(Fault::new("POST", "/approve").lose_answer());
+c.set_approval(true, &env["CI_COMMIT_SHA"])?;
+assert_eq!(gl.approved_by("group/app", iid), ["lint-bot"]);
+```
+
+It answers as GitLab does where tools trip:
+
+| | The fake |
+|---|---|
+| approval for a sha that is not the head (an empty one included) | 409 |
+| a second approval by the same user | 401 |
+| withdrawing an approval that is not there | 404 |
+| editing or deleting another user's note | 403 |
+| a scoped label | replaces its siblings; `set_scoped_labels(false)` for editions that do not |
+| lists | pages with `X-Next-Page`; `set_max_per_page` makes them small |
+| a commit status `running` → `running` | 400 `Cannot transition status via :run from :running`; a finished status is followed by a new one |
+| a push | moves the head; approvals go at once, or with `push_reset_later` when `reset_approvals` is called, as GitLab's delayed reset ([#373846](https://gitlab.com/gitlab-org/gitlab/-/issues/373846)) |
+| `detailed_merge_status` | worked out: `not_open`, `draft_status`, `conflict`, `not_approved` (from the approval rules), `discussions_not_resolved`, `mergeable`; a test may set its own |
+
+`Fault` fails requests by method and path suffix: a status other than 502,
+several times in a row, with `Retry-After`, slowly, or after doing them
+(`lose_answer`). `GitLab::handle` answers anything else, before the fake
+does.
+
 ## Next to the Go glkit
 
 The behaviour is the same; where Go says it with a zero value or a context,
@@ -186,8 +311,8 @@ Rust says it its own way:
 
 - Requests block, and there is no context. The agent's timeout bounds a
   request; `gitlab::Client::sleep` may return an error to stop the retries,
-  and that error is what the request returns. On an async runtime call the
-  client from a blocking task.
+  and that error is what the request returns. On an async runtime use
+  `gitlab::AsyncClient`.
 - What Go returns as `""` is an `Option`: `Rules::waiting_for`,
   `not_actionable`, `blob_url`, `head_sha`, `base`.
 - `set_approval` returns `Result<bool, ApprovalFailed>`; the failure carries
@@ -196,12 +321,6 @@ Rust says it its own way:
 - Everything that reads CI variables has a `_with` twin that takes them from a
   function, for tests: `std::env::set_var` is unsafe since Rust 2024.
 - `MergeRequest::updated_at` is the string GitLab sent.
-
-## Roadmap
-
-- An async client.
-- A webhook receiver with constant-time `X-Gitlab-Token` check.
-- `gitlabtest`: a fake GitLab for tests.
 
 ## Versioning
 

@@ -788,3 +788,10 @@ fn marker_key() {
         assert_eq!(k(body).as_deref(), want, "{body:?}");
     }
 }
+
+/// The client goes to other threads: a bot serves several merge requests at once.
+#[test]
+fn client_is_send_and_sync() {
+    fn check<T: Send + Sync + Clone>() {}
+    check::<Client>();
+}

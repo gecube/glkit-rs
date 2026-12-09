@@ -413,11 +413,10 @@ fn list_rejects_a_bad_next_page() {
     assert!(err.to_string().contains(r#"X-Next-Page "two""#), "{err}");
 }
 
-/// Clients go to other threads: a bot serves several merge requests at once.
+/// The client goes to other threads: a bot serves several merge requests at once.
 #[test]
 fn clients_are_send_and_sync() {
     fn check<T: Send + Sync + Clone>() {}
     check::<Client>();
-    check::<glkit::mrci::Client>();
     check::<gitlab::Token>();
 }

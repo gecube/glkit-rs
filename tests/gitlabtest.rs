@@ -326,10 +326,12 @@ fn mrci_in_a_pipeline() {
     assert_eq!(c.set_approval_outcome(true, &head).unwrap(), Outcome::Already);
     assert_eq!(w.gl.count("POST", "/approve"), 3);
 
-    // A push during the job: the approval of the checked head is refused.
+    // A push during the job: the approvals go, and the job that checked the
+    // previous head leaves the merge request alone.
     w.gl.push(P, w.iid, "aaa2");
-    let err = c.set_approval_outcome(true, &head).unwrap_err();
-    assert!(!err.stands && err.error.has_status(&[409]), "{err}");
+    assert!(w.gl.approved_by(P, w.iid).is_empty(), "approvals after a push");
+    assert_eq!(c.set_approval_outcome(true, &head).unwrap(), Outcome::Stale { stands: false });
+    assert_eq!(w.gl.count("POST", "/approve"), 3);
 
     // The approval of the previous head is still there until GitLab's reset
     // job runs: it is withdrawn and given again for the new head.

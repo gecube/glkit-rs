@@ -296,13 +296,39 @@ impl Client {
     /// [`Client::set_approval`] telling what it did. GitLab refuses an
     /// approval for a sha that is no longer the head, so a push during the
     /// job cannot ride on it.
+    ///
+    /// A job that checked an older commit changes nothing: the merge
+    /// request's head is read before the write, and when it is not `sha` any
+    /// more the outcome is [`Outcome::Stale`]. Without that, a job of an older
+    /// pipeline that finishes late (one that is not cancelled, or one retried
+    /// by hand) withdraws the approval the newer job gave, or withdraws it and
+    /// fails to give it again for the old sha (409). If the head cannot be
+    /// read, the job goes on as if it had not moved.
     pub fn set_approval_outcome(&self, want: bool, sha: &str) -> Result<Outcome, ApprovalFailed> {
         let has = self.approved_by_me().map_err(|error| ApprovalFailed { stands: false, error })?;
-        match (want, has) {
-            (true, _) => self.approve(sha, has),
-            (false, true) => self.retract(),
-            (false, false) => Ok(Outcome::Nothing),
+        if !want && !has {
+            return Ok(Outcome::Nothing);
         }
+        match self.head_moved(sha) {
+            Ok(true) => {
+                self.logf(&format!("approval: the merge request head is no longer {sha}, left as it is"));
+                return Ok(Outcome::Stale { stands: has });
+            }
+            Ok(false) => {}
+            Err(e) => self.logf(&format!("approval: reading the merge request head: {e} (going on)")),
+        }
+        if want { self.approve(sha, has) } else { self.retract() }
+    }
+
+    /// Says whether the merge request's head is a commit other than `sha`,
+    /// that is, whether a job that checked `sha` is late. An empty `sha`, or
+    /// a head GitLab does not report, is not taken as moved.
+    pub fn head_moved(&self, sha: &str) -> Result<bool, Error> {
+        if sha.is_empty() {
+            return Ok(false);
+        }
+        let mr = self.merge_request()?;
+        Ok(!mr.sha.is_empty() && mr.sha != sha)
     }
 
     /// Gives the approval for `sha`. One the bot already holds is withdrawn
@@ -413,12 +439,19 @@ pub enum Outcome {
     Removed,
     /// There was none to withdraw.
     Nothing,
+    /// The merge request's head is no longer the `sha` the job checked:
+    /// nothing was changed. `stands` says whether the bot's approval is on
+    /// the merge request.
+    Stale {
+        /// Whether the bot's approval is on the merge request.
+        stands: bool,
+    },
 }
 
 impl Outcome {
     /// Whether the bot's approval is on the merge request afterwards.
     pub fn stands(self) -> bool {
-        matches!(self, Outcome::Given | Outcome::Already)
+        matches!(self, Outcome::Given | Outcome::Already | Outcome::Stale { stands: true })
     }
 }
 
@@ -429,6 +462,7 @@ impl fmt::Display for Outcome {
             Outcome::Already => "already",
             Outcome::Removed => "removed",
             Outcome::Nothing => "nothing",
+            Outcome::Stale { .. } => "stale",
         })
     }
 }

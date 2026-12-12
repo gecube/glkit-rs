@@ -86,10 +86,16 @@ pub struct MergeRequest {
 impl MergeRequest {
     /// GitLab checked the head commit and found that it conflicts with the
     /// target branch. While GitLab is still checking (after a push),
-    /// `has_conflicts` may be the previous commit's, and does not count.
+    /// `has_conflicts` may be the previous commit's, and does not count. A
+    /// `detailed_merge_status` of `conflict` counts even with `has_conflicts`
+    /// false: the list of merge requests shows a merge request whose target
+    /// branch moved on (`merge_status` `cannot_be_merged_recheck`) so until
+    /// GitLab checks it again, and only a GET of that one merge request makes
+    /// it check.
     pub fn conflicts(&self) -> bool {
         match self.detailed_merge_status.as_str() {
             "unchecked" | "checking" | "preparing" => false,
+            "conflict" => true,
             _ => self.has_conflicts,
         }
     }
@@ -240,6 +246,13 @@ mod tests {
             (r#"{"has_conflicts": true, "detailed_merge_status": "preparing"}"#, false),
             // Another check fails first (GitLab names one), the conflict stands.
             (r#"{"has_conflicts": true, "detailed_merge_status": "not_approved"}"#, true),
+            // The list of merge requests, after the target branch moved on
+            // (merge_status cannot_be_merged_recheck): has_conflicts false,
+            // the status still conflict.
+            (
+                r#"{"has_conflicts": false, "detailed_merge_status": "conflict", "merge_status": "cannot_be_merged_recheck"}"#,
+                true,
+            ),
         ] {
             let mr: MergeRequest = serde_json::from_str(body).unwrap();
             assert_eq!(mr.conflicts(), want, "{body}");

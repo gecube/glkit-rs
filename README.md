@@ -4,9 +4,8 @@
 
 Rust building blocks for linters and bots that review GitLab merge requests.
 The Rust port of the Go [glkit](https://github.com/gecube/glkit) (as of its
-v0.2.0; the two are versioned apart): the same modules, the same behaviour,
-the same tests; and, beyond the Go one, an async client, a webhook receiver
-and a fake GitLab for tests.
+v0.4.1; the two are versioned apart): the same modules, the same behaviour,
+the same tests; and, beyond the Go one, an async client.
 
 A linter that runs in a merge request pipeline, or a bot that reviews merge
 requests, usually ends up writing the same glue: post its verdict as a note
@@ -158,6 +157,7 @@ and says whether the bot's approval stands afterwards.
 | `Ok(Outcome::Already)` | an earlier attempt of the same request approved it and its answer was lost |
 | `Ok(Outcome::Removed)` | the approval was withdrawn |
 | `Ok(Outcome::Nothing)` | there was no approval to withdraw |
+| `Ok(Outcome::Stale { stands })` | the merge request's head is no longer `sha`: nothing was changed |
 | `Err(ApprovalFailed)` | see its `error`; `stands` says where it was left |
 
 GitLab refuses an approval for a commit that is no longer the head, so a push
@@ -167,6 +167,14 @@ when commits are added" GitLab drops the previous head's approvals in a
 background job some seconds after the push
 ([gitlab-org/gitlab#373846](https://gitlab.com/gitlab-org/gitlab/-/issues/373846)),
 so a fast job can still see an approval that is about to disappear.
+
+Before it writes, `set_approval` reads the merge request's head. A job that
+checked an older commit (an older pipeline that finished late, or a job
+retried by hand) changes nothing: it would otherwise take back the approval
+the newer commit got. `head_moved(sha)` is the same check, for a tool that
+wants to leave its note and label alone too. The check and the write are two
+requests, so two jobs of one merge request can still cross; a
+`resource_group` per merge request runs them one at a time.
 
 ### Requests and errors
 

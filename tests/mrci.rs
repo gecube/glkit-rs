@@ -41,6 +41,8 @@ struct State {
     script: HashMap<String, Vec<Reply>>,
     next_id: u64,
     page_size: usize,
+    /// The merge request's head commit, `HEAD_SHA` unless a test pushes.
+    head: String,
 }
 
 /// The part of GitLab's API the client talks to, with the state of one merge
@@ -139,7 +141,7 @@ fn natural(st: &mut State, r: &Req, route: &str) -> Resp {
             if st.approved_by.contains(&BOT_ID) {
                 return Resp::new(401, "");
             }
-            if field("sha") != HEAD_SHA {
+            if field("sha") != st.head {
                 return Resp::new(409, "");
             }
             st.approved_by.insert(BOT_ID);
@@ -177,7 +179,7 @@ fn natural(st: &mut State, r: &Req, route: &str) -> Resp {
             st.notes.remove(at);
             Resp::new(204, "")
         }
-        "GET /" => json_resp(200, json!({ "iid": 3, "labels": st.labels })),
+        "GET /" => json_resp(200, json!({ "iid": 3, "labels": st.labels, "sha": st.head })),
         "PUT /" => {
             for l in field("remove_labels").split(',') {
                 st.labels.retain(|x| x != l);
@@ -194,7 +196,8 @@ fn natural(st: &mut State, r: &Req, route: &str) -> Resp {
 
 /// The fake, a client of it, and the pauses the client took.
 fn new_fake() -> (Fake, Client, Arc<Mutex<Vec<Duration>>>, common::Server) {
-    let fake = Fake(Arc::new(Mutex::new(State { next_id: 1, page_size: 100, ..Default::default() })));
+    let fake =
+        Fake(Arc::new(Mutex::new(State { next_id: 1, page_size: 100, head: HEAD_SHA.into(), ..Default::default() })));
     let f = fake.clone();
     let srv = serve(move |r| f.serve(r));
     let slept = Arc::new(Mutex::new(Vec::new()));
@@ -426,7 +429,7 @@ fn set_approval_gives_it_for_the_head() {
     let (f, c, _, _srv) = new_fake();
     assert!(c.set_approval(true, HEAD_SHA).unwrap());
     assert!(f.approved());
-    assert_eq!(f.called(), ["GET /user", "GET /approvals", "POST /approve"]);
+    assert_eq!(f.called(), ["GET /user", "GET /approvals", "GET /", "POST /approve"]);
 }
 
 /// An approval the bot holds may be the previous head's, still to be removed
@@ -437,7 +440,7 @@ fn set_approval_renews_one_it_holds() {
     f.approve_as(BOT_ID);
     assert!(c.set_approval(true, HEAD_SHA).unwrap());
     assert!(f.approved());
-    assert_eq!(f.called(), ["GET /user", "GET /approvals", "POST /unapprove", "POST /approve"]);
+    assert_eq!(f.called(), ["GET /user", "GET /approvals", "GET /", "POST /unapprove", "POST /approve"]);
 }
 
 #[test]
@@ -449,12 +452,91 @@ fn set_approval_without_head() {
     assert_eq!(f.count("POST /unapprove") + f.count("POST /approve"), 0);
 }
 
-/// GitLab refuses an approval for a sha that is not the head any more.
+/// The head moves between the check and the approve: GitLab refuses an
+/// approval for a sha that is not the head any more.
 #[test]
 fn set_approval_for_a_stale_head_fails() {
     let (f, c, _, _srv) = new_fake();
+    f.on("GET /", [Reply { status: 200, body: r#"{"iid": 3, "sha": "old"}"#.into(), ..Default::default() }]);
     let e = c.set_approval(true, "old").unwrap_err();
     assert!(!e.stands && e.to_string().contains("HTTP 409") && !f.approved(), "{e}");
+}
+
+/// A job of an older commit that finishes after the newer one approved
+/// leaves the newer approval alone: no withdraw, no approve for the old sha.
+#[test]
+fn set_approval_late_job_keeps_the_newer_approval() {
+    let (f, c, _, _srv) = new_fake();
+    f.approve_as(BOT_ID);
+    assert_eq!(c.set_approval_outcome(true, "old").unwrap(), Outcome::Stale { stands: true });
+    assert!(f.approved());
+    assert_eq!(f.called(), ["GET /user", "GET /approvals", "GET /"]);
+}
+
+/// A late job whose commit failed does not take back the approval the newer
+/// commit got.
+#[test]
+fn set_approval_late_job_does_not_withdraw() {
+    let (f, c, _, _srv) = new_fake();
+    f.approve_as(BOT_ID);
+    assert_eq!(c.set_approval_outcome(false, "old").unwrap(), Outcome::Stale { stands: true });
+    assert!(c.set_approval(false, "old").unwrap(), "set_approval: the approval stands");
+    assert!(f.approved());
+    assert_eq!(f.count("POST /unapprove"), 0, "{:?}", f.called());
+}
+
+/// A late job with nothing to withdraw does not even read the head.
+#[test]
+fn set_approval_late_job_nothing_to_withdraw() {
+    let (f, c, _, _srv) = new_fake();
+    assert_eq!(c.set_approval_outcome(false, "old").unwrap(), Outcome::Nothing);
+    assert_eq!(f.count("GET /"), 0, "{:?}", f.called());
+}
+
+/// A late job that wants an approval the bot does not hold: nothing
+/// written, and nothing stands.
+#[test]
+fn set_approval_late_job_without_approval() {
+    let (f, c, _, _srv) = new_fake();
+    assert_eq!(c.set_approval_outcome(true, "old").unwrap(), Outcome::Stale { stands: false });
+    assert!(!c.set_approval(true, "old").unwrap());
+    assert_eq!(f.count("POST /approve"), 0, "{:?}", f.called());
+}
+
+/// When the head cannot be read the job goes on as before; GitLab still
+/// refuses an approval for a stale sha.
+#[test]
+fn set_approval_head_unreadable() {
+    let (f, c, _, _srv) = new_fake();
+    f.on("GET /", [Reply { status: 403, body: "nope".into(), ..Default::default() }]);
+    assert!(c.set_approval(true, HEAD_SHA).unwrap());
+    assert!(f.approved());
+}
+
+#[test]
+fn head_moved() {
+    let (f, c, _, _srv) = new_fake();
+    for (sha, want) in [(HEAD_SHA, false), ("old", true), ("", false)] {
+        assert_eq!(c.head_moved(sha).unwrap(), want, "head_moved({sha:?})");
+    }
+    assert_eq!(f.count("GET /"), 2, "{:?}", f.called());
+    // A merge request GitLab reports without a head is not taken as moved.
+    f.st().head.clear();
+    assert!(!c.head_moved("old").unwrap());
+}
+
+#[test]
+fn outcome_stands_and_says() {
+    for (o, stands, says) in [
+        (Outcome::Given, true, "given"),
+        (Outcome::Already, true, "already"),
+        (Outcome::Removed, false, "removed"),
+        (Outcome::Nothing, false, "nothing"),
+        (Outcome::Stale { stands: true }, true, "stale"),
+        (Outcome::Stale { stands: false }, false, "stale"),
+    ] {
+        assert_eq!((o.stands(), o.to_string().as_str()), (stands, says), "{o:?}");
+    }
 }
 
 /// Both answers are lost: the unapprove worked and its retry would get 404,
@@ -499,7 +581,7 @@ fn set_approval_withdraws() {
     f.approve_as(BOT_ID);
     assert!(!c.set_approval(false, HEAD_SHA).unwrap());
     assert!(!f.approved());
-    assert_eq!(f.called(), ["GET /user", "GET /approvals", "POST /unapprove"]);
+    assert_eq!(f.called(), ["GET /user", "GET /approvals", "GET /", "POST /unapprove"]);
 }
 
 /// Nothing to withdraw: no write at all.
